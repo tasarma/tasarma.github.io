@@ -1,0 +1,22 @@
+{#- Loaded by the theme's base.html at the end of <body> on every page.
+    Interactive figures: a post opts in by listing its scripts in front matter:
+
+      [extra]
+      scripts = ["pinhole.js"]   # files colocated with the post (posts/<name>/index.md)
+
+    Each script is loaded as an ES module and can `import * as THREE from "three"`
+    and `import { registerFigure } from "figures"`. -#}
+{%- if page is defined and page.extra.scripts is defined %}
+<script type="importmap">
+{
+  "imports": {
+    "three": "{{ get_url(path='vendor/three/0.187.0/three.module.js') }}",
+    "three/addons/": "{{ get_url(path='vendor/three/0.187.0/addons') }}/",
+    "figures": "{{ get_url(path='js/figures.js') }}"
+  }
+}
+</script>
+{%- for script in page.extra.scripts %}
+<script type="module" src="{{ page.permalink | safe }}{{ script }}"></script>
+{%- endfor %}
+{%- endif %}

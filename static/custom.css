@@ -506,3 +506,156 @@ body .toc a:hover {
   opacity: 1;
   border-radius: 3px;
 }
+
+/* -------------------------------------------------------------------------
+   14. Interactive figures ({{ interactive() }} shortcode + static/js/figures.js)
+   ----------------------------------------------------------------------- */
+figure.interactive {
+  /* The theme makes figures inline-block (shrink to content); figures need full width. */
+  display: block;
+  width: 100%;
+  margin: 2rem 0;
+  padding: 0;
+}
+
+.interactive-stage {
+  position: relative;
+  width: 100%;
+  height: var(--figure-height, 420px);
+  background: var(--bg-1);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  overflow: hidden;
+  /* Vertical swipes scroll the page; horizontal drags go to the figure. */
+  touch-action: pan-y;
+}
+
+.interactive-stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.interactive-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+  margin-top: 0.75rem;
+  font-family: var(--text-font);
+  font-size: 0.9rem;
+  color: var(--text-1);
+}
+
+.interactive-controls:empty {
+  display: none;
+}
+
+.interactive-slider {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.interactive-slider .interactive-label {
+  white-space: nowrap;
+}
+
+.interactive-slider input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 80px;
+  accent-color: var(--primary-color);
+}
+
+.interactive-slider output {
+  min-width: 5.5em;
+  text-align: right;
+  font-family: var(--mono-text-font);
+  font-size: 0.82rem;
+  color: var(--text-0);
+}
+
+.interactive-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  cursor: pointer;
+}
+
+.interactive-toggle input {
+  accent-color: var(--primary-color);
+}
+
+.interactive-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.interactive-segmented button,
+.interactive-play {
+  font: inherit;
+  font-size: 0.85rem;
+  padding: 0.3rem 0.75rem;
+  border: none;
+  background: var(--bg-1);
+  color: var(--text-1);
+  cursor: pointer;
+}
+
+.interactive-segmented button + button {
+  border-left: 1px solid var(--border-color);
+}
+
+.interactive-segmented button[aria-pressed="true"] {
+  background: var(--primary-color);
+  color: var(--bg-0);
+}
+
+.interactive-play {
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  min-width: 6.5em;
+}
+
+.interactive-segmented button:focus-visible,
+.interactive-play:focus-visible,
+.interactive-slider input:focus-visible {
+  outline: 2px solid var(--primary-color);
+  outline-offset: 2px;
+}
+
+.interactive-readout {
+  flex-basis: 100%;
+  margin: 0;
+  font-family: var(--mono-text-font);
+  font-size: 0.82rem;
+  color: var(--text-1);
+}
+
+figure.interactive figcaption {
+  margin-top: 0.6rem;
+  font-size: 0.88rem;
+  color: var(--text-2);
+  text-align: center;
+}
+
+.interactive-noscript,
+figure.interactive.interactive-failed .interactive-stage::after {
+  padding: 1rem;
+  color: var(--text-2);
+}
+
+figure.interactive.interactive-failed .interactive-stage::after {
+  content: "This figure couldn't start in your browser.";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}

@@ -1,0 +1,25 @@
+{#- Interactive figure placeholder. The post's script fills it via registerFigure(id, ...).
+
+    {{ interactive(id="pinhole", caption="...", alt="...", height="420px", fallback="still.png") }}
+
+    id        required, matches registerFigure("<id>", ...) in the post's script
+    caption   optional figcaption (markdown not rendered)
+    alt       optional text description for screen readers (defaults to caption)
+    height    optional CSS height of the drawing area (default 420px)
+    fallback  optional image shown when JavaScript is disabled -#}
+{%- set caption = caption | default(value="") -%}
+{%- set alt = alt | default(value=caption) -%}
+<figure class="interactive" data-figure="{{ id }}" style="--figure-height: {{ height | default(value='420px') }}">
+  <div class="interactive-stage" role="img" aria-label="{{ alt }}"></div>
+  <div class="interactive-controls"></div>
+  <noscript>
+    {%- if fallback is defined %}
+    <img src="{{ fallback }}" alt="{{ alt }}" />
+    {%- else %}
+    <p class="interactive-noscript">This interactive figure needs JavaScript.</p>
+    {%- endif %}
+  </noscript>
+  {%- if caption %}
+  <figcaption>{{ caption }}</figcaption>
+  {%- endif %}
+</figure>
