@@ -506,3 +506,73 @@ body .toc a:hover {
   opacity: 1;
   border-radius: 3px;
 }
+
+/* -------------------------------------------------------------------------
+   15. Table of contents — show on narrower windows
+   The theme hides the TOC below 1366px. With the 760px page width the right
+   column is still ~220px wide at 1200px, so keep the TOC visible down to there.
+   ----------------------------------------------------------------------- */
+@media (min-width: 1200px) and (max-width: 1365px) {
+  body .toc {
+    display: block;
+  }
+}
+
+/* -------------------------------------------------------------------------
+   16. Table of contents — collapsible box under the title on narrow screens
+   Below 1200px the sidebar TOC is hidden (and below 992px the sidebar would
+   sit after the whole post), so templates/page.html renders the same list in
+   a <details> box at the top of the post instead.
+   ----------------------------------------------------------------------- */
+.toc-inline {
+  display: none;
+}
+
+@media (max-width: 1199px) {
+  .toc-inline {
+    display: block;
+    margin: 1rem 0 1.5rem;
+    padding: 0.6rem 1rem;
+    background-color: var(--bg-2);
+    border-left: 3px solid var(--primary-color);
+    border-radius: 4px;
+    font-family: sans-serif;
+  }
+
+  .toc-inline summary {
+    cursor: pointer;
+    font-weight: 700;
+    color: var(--text-0);
+  }
+
+  .toc-inline[open] summary {
+    margin-bottom: 0.5rem;
+  }
+
+  .toc-inline ul {
+    list-style-type: none;
+    margin: 0;
+    padding-left: 1em;
+  }
+
+  .toc-inline > ul {
+    padding-left: 0;
+  }
+
+  .toc-inline li {
+    margin: 0.2rem 0;
+  }
+
+  .toc-inline a {
+    color: var(--text-2);
+    border-bottom: none;
+  }
+
+  .toc-inline .parent > a {
+    color: var(--text-0);
+  }
+
+  .toc-inline a:hover {
+    color: var(--primary-color);
+  }
+}
