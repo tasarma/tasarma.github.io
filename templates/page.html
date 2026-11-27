@@ -84,10 +84,33 @@
                     Deliberately not class="toc": toc.js scrolls `.toc a` links into
                     view, which would yank the page back up while the box is open. -#}
                 {% if config.extra.toc | default(value=false) and page.toc %}
-                    <details class="toc-inline">
+                    <details class="toc-inline" id="toc-inline">
                         <summary>Table of Contents</summary>
                         {% include "partials/toc_list.html" %}
                     </details>
+
+                    {#- Floating button that jumps back to the box above once it has
+                        scrolled out of view (narrow screens only, custom.css §17). -#}
+                    <button type="button" class="toc-jump" aria-label="Go to table of contents" title="Table of contents" hidden>
+                        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="6 15 12 9 18 15"/>
+                        </svg>
+                    </button>
+                    <script>
+                        (() => {
+                            const box = document.getElementById("toc-inline");
+                            const btn = document.querySelector(".toc-jump");
+                            if (!box || !btn || !("IntersectionObserver" in window)) return;
+                            // Show the button only after the box has scrolled up past the top.
+                            new IntersectionObserver(([e]) => {
+                                btn.hidden = e.isIntersecting || e.boundingClientRect.top > 0;
+                            }).observe(box);
+                            btn.addEventListener("click", () => {
+                                box.open = true;
+                                box.scrollIntoView({ behavior: "smooth", block: "start" });
+                            });
+                        })();
+                    </script>
                 {% endif %}
 
                 <section class="body">

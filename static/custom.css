@@ -576,3 +576,44 @@ body .toc a:hover {
     color: var(--primary-color);
   }
 }
+
+/* -------------------------------------------------------------------------
+   17. Jump-to-TOC button — narrow screens only
+   Appears once the inline TOC box (§16) has scrolled out of view; clicking it
+   scrolls back to the box and opens it. Wide screens have the sticky sidebar.
+   ----------------------------------------------------------------------- */
+.toc-inline {
+  scroll-margin-top: 1rem;
+}
+
+.toc-jump {
+  display: none;
+}
+
+@media (max-width: 1199px) {
+  .toc-jump {
+    display: grid;
+    place-items: center;
+    position: fixed;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 50;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 1px solid var(--border-color, rgba(127, 127, 127, 0.3));
+    border-radius: 50%;
+    background-color: var(--bg-2);
+    color: var(--text-0);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+    cursor: pointer;
+  }
+
+  .toc-jump:hover {
+    color: var(--primary-color);
+  }
+
+  .toc-jump[hidden] {
+    display: none;
+  }
+}
