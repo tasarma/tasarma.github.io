@@ -1,0 +1,443 @@
++++
+title = "Foreign Function Interface (FFI) in Rust, Part 2: Crossing the Boundary"
+description = "TODO: one sentence on what readers will be able to do after this post."
+weight = 1
+date = 2026-11-17
+draft = false # remove when ready to publish
+
+[taxonomies]
+categories = ["Rust"]
+
+[extra]
+comment = true
++++
+
+{% note(header='Work in Progress') %}
+This post is still not complete. Some sections may change, and the conclusion is coming soon.
+{% end %}
+
+<!-- TODO: Intro. Recap Part 1 in 2–3 sentences and say what this post builds. -->
+In [Part 1](@/posts/ffi_part1.md), we covered the foundations: `unsafe` and safety contracts, references vs raw pointers, `NonNull<T>` and the null-pointer optimization, and `#[repr(C)]`. That last one hinted at something bigger: Rust and C agreeing on a shared contract. Now it's time to put them to work.
+
+## How Does FFI Actually Work?
+An FFI is a bridge that lets a program written in one language (say, Rust) call a function written in another (say, C)[^1]. Most languages don't talk to each other directly. Instead, they meet in the middle and expose functions using C's conventions.
+
+What makes FFI possible is the **Application Binary Interface (ABI)**. An ABI is the low-level contract that specifies how compiled programs interact with each other. The contract covers things like how arguments are passed to a function (registers or stack), where the return value goes, and how data is laid out in memory. For example, on x86_64 Linux the first integer argument goes in `rdi`, the second in `rsi`, and the result comes back in `rax`. If the caller and the callee disagree on that, you read garbage. In this sense, the C ABI is the contract that defines how compiled C code interacts with other code at runtime[^2].
+
+Strictly speaking, there isn't *one* C ABI. Each platform (OS + CPU architecture) defines its own: System V on Linux and macOS, the Microsoft x64 convention on Windows, AAPCS on ARM, and so on. Rust's `extern "C"` simply means "the default ABI chosen by the dominant C compiler for the target"[^4].
+
+Because every major platform documents a C ABI and keeps it stable, it has become the **lingua franca** for language interoperability[^2]. Rust's own ABI, on the other hand, is **not stable**: it can change between compiler versions, and the default `repr(Rust)` struct layout is unspecified. That's exactly why Rust code crossing the boundary uses `extern "C"` and `#[repr(C)]`[^5].
+
+{% note(clickable=true, hidden=true, header='API vs ABI') %}
+API (Application **Programming** Interface) and ABI (Application **Binary** Interface) are both contracts that define how software components interact, but at different levels of abstraction.
+
+| Feature | API | ABI |
+| :--- | :--- | :--- |
+| **Scope** | Source code | Compiled binary / Machine code |
+| **Visibility** | Human-readable (headers, documentation) | Machine-readable |
+| **Defined By** | Language standards, documentation | Architecture specs, compiler, linker |
+| **Failure Mode** | Compilation error | Runtime crash or incorrect behavior |
+| **Fix** | Modify and recompile source | Rebuild against a matching library version |
+
+{% end %}
+
+### Calling a FFI function
+Let's assume you want to call external funciton `time` from C's `libc` inside a Rust program.
+
+{% character() %}
+Then I need to add the `libc` crate and import the `time` function, right?
+{% end %}
+
+{% character(position='left') %}
+Nope! You can declare `time` yourself and call it. No `libc` crate needed. Rust's standard library already links the C library, so the linker finds the symbol. You just have to tell Rust what it looks like. Hehe!
+{% end %}
+
+{% note(clickable=true, hidden=true, header='Human-Readable Code to Machine Code') %}
+CPUs execute binary machine instructions, not human-readable source code. Getting from your code to a running program takes a few stages and for now, you care about what happens during compilation and linking[^3]:
+- **Compiler (compilation + assembly):** Checks your code, optimizes it, and translates each source unit into an object file containing machine code. Calls to functions (e.g., `time`) defined elsewhere (e.g., `libc`) aren't **wired up yet**, they sit in the **object file** as named **symbols** waiting to be resolved.
+
+- **Linker:** Takes all your object files plus any needed libraries (like `libc`), arranges them, and resolves those symbol names to actual addresses to produce an executable or library. When you run the program, the OS loader then brings it into memory for the CPU to execute.
+{% end %}
+
+In order to call `time` inside Rust, you have to sove two distinct problems:
+- **The "What" (Symbol Resolution):** Object files use a global symbol table (like ELF on Linux or PE on Windows). They only know names, not signatures. The linker handles this by matching string names to memory addresses at build time.
+
+- **The "How" (Type Signatures):** Because symbol names carry zero type information, the compiler has no idea how many parameters a function expects or what it returns.
+
+This is why Rust requires an **unsafe extern block**:
+```rust, linenos
+unsafe extern "C" {
+    fn time(t: *mut i64) -> i64;
+}
+```
+You are essentially making a pinky promise to the compiler: "Trust me, this signature is correct for this symbol." If the types or calling convention don't match the actual C implementation, calling it can trigger undefined behavior[^4]. For example, declare `time` as returning `i32` and the compiler won't complain, but on 64-bit platforms C's `time_t` is 64 bits wide. The result looks fine until 2038, yet you've already broken your promise.
+
+### Turning the Tables: Exposing a Rust Function to C
+Interoperability is a two-way street. If you write a high-performance function in Rust and want C code to consume it, you have to prevent Rust’s compiler from `altering (mangling)` the function name during compilation.
+
+By combining `extern "C"` with #[unsafe(no_mangle)], you preserve the exact function name so external linkers can find it:
+```rust, linenos
+#[unsafe(no_mangle)]
+pub extern "C" fn add_numbers(n: i32, k: i32) -> i32 {
+    n + k
+}
+```
+Once compiled into a library, C code can declare `int add_numbers(int n, int k);` and call `add_numbers` directly.
+
+## Primitive Types
+Notice that C's `int` became Rust's `i32` in `add_numbers`. That's no accident. When writing Rust bindings for C functions, your main job is matching C types to their Rust equivalents across the FFI boundary. Usually on every desktop, mobile and server target, C's `int` lines up with Rust's `i32`, so a naive binding looks like this:
+
+```rust, linenos
+unsafe extern "C" {
+    // int add(int x, int y);
+    fn add(x: i32, y: i32) -> i32;
+}
+```
+
+Because some C types vary depending on the operating system or CPU architecture, Rust provides C type aliases in `core::ffi` (re-exported as `std::ffi`; you'll also see the same aliases in `std::os::raw` and the `libc` crate)[^6]. These aliases automatically match the target platform. For instance, `c_int` is `i16` on 16-bit targets like AVR or MSP430, and `i32` on x86-64. So the portable version of the binding above is:
+
+```rust, linenos
+use std::ffi::c_int;
+
+unsafe extern "C" {
+    // int add(int x, int y);
+    fn add(x: c_int, y: c_int) -> c_int;
+}
+```
+
+{% note(clickable=true, hidden=true, header='C-to-Rust Primitive Type Mapping') %}
+The table below shows how common C types map on common 64-bit targets (Windows, macOS, and Linux on x86-64 or aarch64), along with their Rust aliases:
+
+| C Type | Rust Type | `core::ffi` / `std::ffi` Alias | Notes |
+| :--- | :--- | :--- | :--- |
+| `char` | `i8` / `u8` | `c_char` | Signedness depends on target: `u8` on Linux aarch64, `i8` elsewhere in this table |
+| `signed char` | `i8` | `c_schar` | |
+| `unsigned char` | `u8` | `c_uchar` | |
+| `short` | `i16` | `c_short` | |
+| `unsigned short` | `u16` | `c_ushort` | |
+| `int` | `i32` | `c_int` | `i16` on 16-bit targets (e.g., AVR, MSP430) |
+| `unsigned int` | `u32` | `c_uint` | |
+| `long` | `i64` / `i32` | `c_long` | `i32` on Windows, `i64` on 64-bit Unix |
+| `unsigned long` | `u64` / `u32` | `c_ulong` | `u32` on Windows, `u64` on 64-bit Unix |
+| `long long` | `i64` | `c_longlong` | |
+| `unsigned long long` | `u64` | `c_ulonglong` | |
+| `float` | `f32` | `c_float` | |
+| `double` | `f64` | `c_double` | |
+| `bool` / `_Bool` | `bool` | — | |
+| `size_t` | `usize` | — | `c_size_t` exists but is nightly-only |
+| `ptrdiff_t` | `isize` | — | `c_ptrdiff_t` exists but is nightly-only |
+| `void *` | `*mut c_void` | `c_void` | Use `*const c_void` for read-only pointers |
+| `T *` / `const T *` | `*mut T` / `*const T` | — | |
+{% end %}
+
+### `c_char` and `u8`
+A common mistake in hand-written bindings is writing `*const u8` where C expects `const char *`. Because `c_char` is `i8` on some targets (x86-64, and aarch64 on macOS and Windows) and `u8` on others (Linux aarch64, 32-bit ARM, and RISC-V), a `*const u8` signature compiles on targets where `c_char` is `u8`. But as soon as you pass it a `CString::as_ptr()` on x86-64 (where `c_char` is `i8`), you get a type error. Use `c_char` in FFI signatures instead:
+
+```rust
+                       C Header: const char *
+                                  │
+                                  ▼
+                    Rust FFI: *const c_char
+                                  │
+                 ┌────────────────┴────────────────┐
+                 ▼                                 ▼
+       c_char = i8 (Signed)              c_char = u8 (Unsigned)
+  ┌────────────────────────────┐    ┌────────────────────────────┐
+  │ • x86-64 (Linux/macOS/Win) │    │ • aarch64 Linux            │
+  │ • aarch64 macOS            │    │ • 32-bit ARM               │
+  │ • aarch64 Windows          │    │ • RISC-V                   │
+  └────────────────────────────┘    └────────────────────────────┘
+```
+
+On the flip side, Rust's standard byte and ASCII APIs such as `b'...'` byte literals, `str::as_bytes`, `CStr::to_bytes`, and `u8::to_ascii_lowercase`, work with `u8`. When working with a `c_char` value, cast it to `u8` to run your byte logic, then cast back to `c_char`:
+
+```rust, linenos
+use std::ffi::c_char;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn upper_char(ch: c_char) -> c_char {
+    (ch as u8).to_ascii_uppercase() as c_char
+}
+```
+Casting between `c_char` and `u8` with `as` is safe and lossless because:
+- **Every bit pattern is valid for both:** `c_char` and `u8` share the same size and alignment on every target, and any byte is a valid value of either type.
+- **Values stay intact:** The cast preserves the exact underlying bit pattern, so casting back restores the original byte.
+
+## Structs
+Rust does not lock down default struct [layouts](@/posts/ffi_part1.md#memory-layout-size-alignment-and-repr), and it hides the internal representation of types like `String`, `Vec<T>`, slices, tuples, and `Box<dyn Trait>`. Crossing the FFI boundary therefore requires explicit layout guarantees. Annotating a struct with `repr(C)` tells rustc to follow C's layout rules, while the `improper_ctypes` (for `extern` blocks) and `improper_ctypes_definitions` (for `extern "C" fn` definitions) lints help catch fields that cannot safely cross into C[^7].
+
+Let's bring back the `SensorRecord` from Part 1, this time with its C counterpart side by side:
+
+```c, linenos
+struct SensorRecord {
+  bool active;
+  uint32_t reading;
+  uint8_t category;
+};
+```
+
+```rust, linenos
+#[repr(C)]
+pub struct SensorRecord {
+    active: bool,
+    reading: u32,
+    category: u8,
+}
+```
+
+### Choosing Safe Field Types
+To keep a struct valid across FFI, every field must have a compatible representation, and this rule applies recursively. A `#[repr(C)]` struct with a `String` inside is still not FFI-safe. Safe field types include:
+
+- Primitive types and raw pointers.
+- Nested `repr(C)` structs, and C-compatible enums or unions (covered [below](#enums-and-unions)).
+- Fixed-size arrays `[T; N]`.
+- Nullable pointer Options, including `Option<NonNull<T>>`, `Option<&T>`, and `Option<extern "C" fn(...)>`, which represent `None` as a null pointer within a single pointer's footprint.
+
+### By Value or by Pointer?
+Once your struct layout matches C, decide how functions should receive or return it. Passing **by value** gives the callee its own copy and avoids lifetime or shared-mutation concerns. Passing **by pointer** makes more sense for example when the struct is heavy.
+
+The trade-off is that passing by pointer brings back the lifetime and aliasing concerns that passing by value avoids.
+
+```rust, linenos
+#[unsafe(no_mangle)]
+pub extern "C" fn is_active(record: SensorRecord) -> bool {
+    record.active
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn reset_reading(record: *mut SensorRecord) {
+    // SAFETY: the caller guarantees `record` is non-null,
+    // aligned, and not aliased.
+    unsafe { (*record).reading = 0 };
+}
+```
+
+### Zero-Overhead Wrappers with `#[repr(transparent)]`
+When you only need a lightweight wrapper around a single value, `#[repr(transparent)]` is the right tool. A single-field `#[repr(C)]` struct already matches its field's size and alignment, but some ABIs pass a struct differently from the bare value inside it. `#[repr(transparent)]` additionally guarantees the same function-call ABI as that field.
+
+## Enums and Unions
+Rust enums are full sum types whose variants can carry payloads, whereas C enums are essentially named integers. Only payload-free Rust enums map onto C enums; when variants carry data, C typically pairs an integer tag with a union. So this section covers payload-free enums, raw unions, and the tag-plus-union combo C uses for data-carrying variants.
+
+### Payload-Free Enums: Validate Incoming Values
+At runtime, a payload-free Rust enum is represented by its discriminant, the integer identifying which variant is active. Adding `#[repr(C)]` tells Rust to give that discriminant the size a C compiler would choose for the equivalent enum.
+
+Even with `repr(C)`, C is permissive: any integer can be assigned to a C enum type. Rust requires an enum value to match one of its declared variants, so receiving an unexpected discriminant directly in a Rust enum is undefined behavior. Instead, declare the FFI function with an integer return type and validate it using `TryFrom`:
+
+```rust, linenos
+use std::ffi::c_int;
+
+#[repr(C)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info = 0,
+    Warn = 1,
+    Error = 2,
+}
+
+unsafe extern "C" {
+    fn current_log_level() -> c_int;
+}
+
+impl TryFrom<c_int> for LogLevel {
+    type Error = c_int;
+
+    fn try_from(code: c_int) -> Result<Self, c_int> {
+        match code {
+            0 => Ok(LogLevel::Info),
+            1 => Ok(LogLevel::Warn),
+            2 => Ok(LogLevel::Error),
+            unknown => Err(unknown),
+        }
+    }
+}
+
+pub fn read_log_level() -> Result<LogLevel, c_int> {
+    // SAFETY: `current_log_level` takes no arguments and has no
+    // preconditions; the declared signature matches the C header.
+    let raw = unsafe { current_log_level() };
+    LogLevel::try_from(raw)
+}
+```
+
+Here `LogLevel` never actually crosses the boundary, since the FFI function returns a plain `c_int`. The `#[repr(C)]` and explicit discriminants matter for the other direction: passing a `LogLevel` **to** C. That direction is always safe, because a Rust enum always holds a valid variant. In short: Rust → C is safe, C → Rust needs validation.
+
+### Unions: Safe Writes, Unsafe Reads
+A Rust union works like a C union: all fields start at offset 0, and the union is as large as its largest field (rounded up to its strictest alignment). Mark any union that crosses the boundary `#[repr(C)]`, since the default layout isn't guaranteed to match C's[^7]:
+
+```rust, linenos
+#[repr(C)]
+pub union IntOrFloat {
+    pub i: u32,
+    pub f: f32,
+}
+```
+
+Because a union tracks no runtime tag, it does not know which field holds a valid value. Writing a field is safe because it just overwrites raw bytes: union fields can only be `Copy` types or `ManuallyDrop<T>`, so there's never an old value to drop. Reading a field is unsafe because you are asserting the bytes are valid for that field's type[^8]. For `IntOrFloat`, every bit pattern happens to be a valid `u32` and a valid `f32` (this is how `f32::to_bits` works), but the compiler can't know that in general. With a `bool` field, most bit patterns would be undefined behavior.
+
+That's why C rarely uses a bare union on its own: it pairs it with a tag that says which field is live.
+
+### Tagged Unions: Translate in One Place
+C frequently combines an integer tag and a union inside a struct, relying on programmer convention to keep the tag and active union field in sync:
+
+```c, linenos
+struct Packet {
+  int kind; /* PACKET_ID or PACKET_LATENCY */
+  union {
+    int64_t id;
+    double latency;
+  } payload;
+};
+```
+
+To handle this cleanly in Rust, mirror that structure with a `repr(C)` struct and union, and keep the tag as `c_int`. Then convert into a safe Rust enum in one central place by reading only the field indicated by the tag.
+
+```rust, linenos
+use std::ffi::c_int;
+
+pub const PACKET_ID: c_int = 0;
+pub const PACKET_LATENCY: c_int = 1;
+
+#[repr(C)]
+pub union CPacketPayload {
+    pub id: i64,
+    pub latency: f64,
+}
+
+#[repr(C)]
+pub struct CPacket {
+    pub kind: c_int,
+    pub payload: CPacketPayload,
+}
+
+pub enum Packet {
+    Id(i64),
+    Latency(f64),
+}
+
+fn read_packet(packet: &CPacket) -> Option<Packet> {
+    // SAFETY: each arm reads only the field that `kind` marks as active.
+    match packet.kind {
+        PACKET_ID => Some(Packet::Id(unsafe { packet.payload.id })),
+        PACKET_LATENCY => Some(Packet::Latency(unsafe { packet.payload.latency })),
+        _ => None,
+    }
+}
+```
+Unrecognized tags turn into `None` rather than undefined behavior, giving the rest of your program a `Packet` whose tag and payload cannot drift out of sync.
+
+{% note(clickable=true, hidden=true, header='Can Rust Build This Layout Itself?') %}
+Yes. Since [RFC 2195](https://rust-lang.github.io/rfcs/2195-really-tagged-unions.html), putting `#[repr(C)]` (or `#[repr(u8)]`, `#[repr(C, u8)]`, etc.) on an enum with fields gives it a defined tag-plus-union layout, the same shape as `CPacket`[^7]. It's handy for sending data *to* C, but for data coming *from* C the same invalid-tag problem applies, so translating by hand stays the safe option.
+{% end %}
+
+Going from a Rust enum to C just means setting the tag and writing the variant's value into the matching union field, which is safe and requires no `unsafe` block at all:
+```rust, linenos
+fn to_c_packet(packet: Packet) -> CPacket {
+    match packet {
+        Packet::Id(id) => CPacket {
+            kind: PACKET_ID,
+            payload: CPacketPayload { id },
+        },
+        Packet::Latency(latency) => CPacket {
+            kind: PACKET_LATENCY,
+            payload: CPacketPayload { latency },
+        },
+    }
+}
+```
+
+## Slices
+So far, every value we've passed has had a fixed size. Arrays are different: their length lives *outside* the type. C does not have a slice type. Instead, C functions usually receive a pointer to an array and its length separately:
+```c, linenos
+int sum_values(const int *values, size_t count);
+```
+A Rust slice reference (`&[T]`) bundles a pointer and a length into one value, along with guarantees about the memory it points to. That two-part shape has no C equivalent, so `&[T]` can't appear directly in an `extern "C"` signature.
+
+### C Pointers to Rust Slices
+Rust provides two functions in `std::slice` for this[^9]:
+- `from_raw_parts()` creates an immutable slice.
+- `from_raw_parts_mut()` creates a mutable slice.
+
+Before creating a slice, make sure that:
+- The pointer is non-null and properly aligned, even when the length is zero.
+- The memory contains the requested number of initialized elements.
+- The entire memory range belongs to a single allocation.
+- The memory remains valid for the slice's entire lifetime.
+- Nothing else mutates the memory while the slice exists (for `from_raw_parts_mut`, nothing else may access it at all).
+- The total size in bytes (`len * size_of::<T>()`) does not exceed `isize::MAX`.
+
+These are `from_raw_parts`'s safety contract, which [Part 1](@/posts/ffi_part1.md#safety-contracts) taught you to read.
+
+What could be tricky is that C allows `NULL` pointers with a length of 0 to mean an empty list. Rust doesn't: `from_raw_parts()` requires a non-null pointer even for empty slices.
+
+A small helper handles the empty case before calling `from_raw_parts`:
+```rust, linenos
+use std::slice;
+
+/// # Safety
+///
+/// When `len` is non-zero, `ptr` and `len` must satisfy the requirements
+/// of [`slice::from_raw_parts`] for `'a`.
+pub unsafe fn slice_from_c_ptr<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if len == 0 {
+        return &[];
+    }
+
+    // SAFETY: `len` is non-zero, and the caller guarantees `ptr` meets
+    // `slice::from_raw_parts` requirements for `'a`.
+    unsafe { slice::from_raw_parts(ptr, len) }
+}
+```
+The caller is still responsible for ensuring that the pointer and length describe valid memory; the helper only removes the NULL-with-zero-length trap.
+
+Now the `sum_values` function from the start of this section can be written in Rust:
+```rust, linenos
+use std::ffi::c_int;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sum_values(values: *const c_int, count: usize) -> c_int {
+    // SAFETY: the C caller guarantees `values`/`count` describe a valid array.
+    let values = unsafe { slice_from_c_ptr(values, count) };
+    values.iter().fold(0, |acc, &v| acc.wrapping_add(v))
+}
+```
+It uses `wrapping_add` rather than `.sum()`, because an overflow panic in a debug build would abort the process at the `extern "C"` boundary.
+
+### Rust Slices to C
+Passing a slice to C is more direct. Use `as_ptr()` for read-only data or `as_mut_ptr()` when C needs to modify it, and pass `len()` alongside. For example, a C function might look like this:
+```c, linenos
+void boost_samples(int32_t *samples, size_t len, int32_t gain);
+```
+Its Rust declaration is:
+
+```rust, linenos
+unsafe extern "C" {
+    fn boost_samples(samples: *mut i32, len: usize, gain: i32);
+}
+
+pub fn apply_gain(samples: &mut [i32], gain: i32) {
+    let len = samples.len();
+    let ptr = samples.as_mut_ptr();
+
+    // SAFETY: `ptr` and `len` come from a valid `&mut [i32]`, nothing else
+    // accesses `samples` during the call, and `boost_samples` only touches
+    // the first `len` elements and doesn't keep the pointer.
+    unsafe { boost_samples(ptr, len, gain) };
+}
+```
+Keep two details in mind:
+- **Dangling empty pointers:** An empty slice's pointer is non-null but does not point to real memory. C code that checks `ptr != NULL` instead of `len != 0` and then reads `ptr[0]` reads garbage.
+- **Borrowed, not owned:** Sending a slice only lends memory for the call. There is no `into_raw_parts` on slices because slices do not own allocations.
+
+## Conclusion
+<!-- TODO: recap bullets, as in Part 1 -->
+
+## Resources
+[^1]: [Foreign function interface](https://en.wikipedia.org/wiki/Foreign_function_interface)
+[^2]: [Application binary interface](https://en.wikipedia.org/wiki/Application_binary_interface)
+[^3]: [The Invisible Pipeline: A Guide to Compilation, Linking, and Execution](https://medium.com/@Espress0/the-invisible-pipeline-a-guide-to-compilation-linking-and-execution-280862202770)
+[^4]: [External blocks](https://doc.rust-lang.org/reference/items/external-blocks.html#abi)
+[^5]: [The Rustonomicon: Foreign Function Interface](https://doc.rust-lang.org/nomicon/ffi.html)
+[^6]: [Module `core::ffi`](https://doc.rust-lang.org/core/ffi/index.html)
+[^7]: [Type layout: Representations](https://doc.rust-lang.org/reference/type-layout.html#representations)
+[^8]: [Unions](https://doc.rust-lang.org/reference/items/unions.html)
+[^9]: [Function `std::slice::from_raw_parts`](https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html)
