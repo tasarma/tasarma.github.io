@@ -12,10 +12,6 @@ categories = ["Rust"]
 comment = true
 +++
 
-{% note(header='Work in Progress') %}
-This post is still not complete. Some sections may change, and the conclusion is coming soon.
-{% end %}
-
 In [Part 1](@/posts/ffi_part1.md), we covered the foundations: `unsafe` and safety contracts, references vs raw pointers, `NonNull<T>` and the null-pointer optimization, and `#[repr(C)]`. That last one hinted at something bigger: Rust and C agreeing on a shared contract. Now it's time to put them to work.
 
 ## How Does FFI Actually Work?
@@ -375,7 +371,7 @@ Before creating a slice, make sure that:
 
 These are `from_raw_parts`'s safety contract, which [Part 1](@/posts/ffi_part1.md#safety-contracts) taught you to read.
 
-What could be tricky is that C allows `NULL` pointers with a length of 0 to mean an empty list. Rust doesn't: `from_raw_parts()` requires a non-null pointer even for empty slices.
+What could be tricky is that C allows `NULL` pointers with a length of `0` to mean an empty list. Rust doesn't: `from_raw_parts()` requires a non-null pointer even for empty slices.
 
 A small helper handles the empty case before calling `from_raw_parts`:
 ```rust, linenos
@@ -436,8 +432,184 @@ Keep two details in mind:
 - **Dangling empty pointers:** An empty slice's pointer is non-null but does not point to real memory. C code that checks `ptr != NULL` instead of `len != 0` and then reads `ptr[0]` reads garbage or crashes.
 - **Borrowed, not owned:** Sending a slice only lends memory for the call. There is no `into_raw_parts` on slices because slices do not own allocations.
 
-## Rule of Thumb: Validate What Comes In, Lend What Goes Out
+### Rule of Thumb: Validate What Comes In, Lend What Goes Out
 Anything C hands you (enum discriminants, union tags, pointer-and-length pairs) is just bits until you check it, so convert it into a Rust type in one place and reject what doesn't fit. Anything you hand C is only lent for the duration of the call. If C keeps a pointer after the call returns, the contract is broken, and no `unsafe` block on the Rust side can fix that.
+
+## Opaque Types
+An opaque type is a type whose internal structure is hidden from the other language. Instead of passing the actual object, you pass a pointer to it. This is useful when a type's memory layout is not **guaranteed** to match between Rust and C, such as Rust's `Vec` or C's `FILE`, or when you want to keep a type's invariants private.
+
+- **Rust type behind a C handle:** Rust defines and owns the object, while C only holds a pointer and interacts with it through exported functions.
+
+- **C type behind a Rust handle:** A C library owns and creates the object, while Rust treats it as an opaque type without knowing its internal layout.
+
+For the first case, Rust allocates the object with `Box` and hands C a raw pointer. C gets a matching function to give it back:
+
+```rust, linenos
+pub struct Counter {
+    hits: Vec<u32>, // not repr(C): C never sees inside
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn counter_new() -> *mut Counter {
+    Box::into_raw(Box::new(Counter { hits: Vec::new() }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn counter_free(counter: *mut Counter) {
+    if !counter.is_null() {
+        // SAFETY: `counter` came from `counter_new` and is freed only once.
+        drop(unsafe { Box::from_raw(counter) });
+    }
+}
+```
+
+On the C side, an incomplete struct declaration is enough. C can hold and pass the pointer, but it can't look inside:
+
+```c, linenos
+typedef struct Counter Counter;
+
+Counter *counter_new(void);
+void counter_free(Counter *counter);
+```
+
+For the second case, declare the C type in Rust as a zero-sized `#[repr(C)]` struct. The `PhantomData` marker stops Rust from assuming the type is `Send`, `Sync`, or `Unpin`[^5]:
+
+```rust, linenos
+use std::marker::{PhantomData, PhantomPinned};
+
+#[repr(C)]
+pub struct Sensor {
+    _data: (),
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+unsafe extern "C" {
+    // Sensor *sensor_open(void);
+    fn sensor_open() -> *mut Sensor;
+    // void sensor_close(Sensor *sensor);
+    fn sensor_close(sensor: *mut Sensor);
+}
+```
+Rust has a dedicated syntax for this, `extern { type Sensor; }`, but it's still unstable.
+
+The key concept is **ownership**: one side creates and owns the object, and the other accesses it through a pointer. Every object must be released exactly once, by the side that allocated it. Never pass a `Box` to C's `free()`, and never call `Box::from_raw` on a pointer that came from `malloc`. Pointers must never be used after the underlying object has been destroyed.
+
+## Generating Bindings Instead of Writing Them
+Hand-written bindings drift out of sync with the code they describe. Let tools generate them for you.
+
+### Calling C from Rust with [bindgen](https://github.com/rust-lang/rust-bindgen)
+`bindgen` is a Rust tool that generates Rust bindings from C (and some C++) header files. You usually call it inside a crate's `build.rs` build script during compilation. There's also a CLI (`cargo install bindgen-cli`) if you'd rather generate the bindings once and commit them[^11].
+
+Under the hood, bindgen parses your C headers with `libclang`, so you need it installed. It then outputs matching Rust code. That generated code includes `extern` blocks, `repr(C)` structs, and constants.
+
+Keeping your C headers as the single source of truth saves you from writing and maintaining repetitive FFI code by hand. When a C header changes, bindgen updates the generated Rust declarations automatically instead of leaving them out of sync.
+
+Say `c_src/sensor.h` declares:
+```c, linenos
+int sensor_add(int a, int b);
+```
+
+Add `bindgen`, plus `cc` to compile the C code, as build dependencies:
+```toml, linenos
+[build-dependencies]
+bindgen = "0.73"
+cc = "1"
+```
+
+Then generate the bindings in `build.rs`:
+```rust, linenos
+use std::env;
+use std::path::PathBuf;
+
+fn main() {
+    // Compile `sensor.c` and link it into this crate
+    cc::Build::new().file("c_src/sensor.c").compile("sensor");
+
+    let bindings = bindgen::Builder::default()
+        .header("c_src/sensor.h")
+        // Tell Cargo to re-run when headers change
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .generate()
+        .expect("Failed to generate bindings for sensor.h");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
+    bindings
+        .write_to_file(out_dir.join("bindings.rs"))
+        .expect("Failed to write generated bindings");
+}
+```
+bindgen only generates *declarations*. Without the `cc` line (or a `cargo:rustc-link-lib` instruction for a prebuilt library), the build fails at the link step.
+
+This writes the generated file into the crate’s `OUT_DIR` (usually `target/<debug or release>/build/<crate name and hash>/out`).
+
+You can then pull this generated file into your crate with the `include!` macro like so:
+```rust, linenos
+mod sys {
+    // Generated code keeps C's naming style
+    #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case)]
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    // SAFETY: `sensor_add` takes two plain integers and has no preconditions.
+    unsafe { sys::sensor_add(a, b) }
+}
+```
+
+{% note(clickable=true, hidden=true, header='Tip') %}
+To see what bindgen produced, open `bindings.rs` in `OUT_DIR`. Or run `cargo expand`, which requires [cargo-expand](https://github.com/dtolnay/cargo-expand) and a nightly toolchain.
+{% end %}
+
+### Generating C Headers from Rust with [cheadergen](https://github.com/LukeMathWalker/officina/tree/main/cheadergen)
+With `bindgen` you generated the Rust declarations for calling C. Now go the other way: `cheadergen` (C Header Generator, the inverse of `bindgen`) generates C headers from Rust libraries that expose a C-compatible API.
+
+As covered earlier, `extern "C"` sets the C calling convention and `#[unsafe(no_mangle)]` keeps the symbol name predictable for the linker. cheadergen skips any function missing either, and refuses to emit structs without `#[repr(C)]`.
+
+You start by annotating your FFI-facing functions (and `repr(C)` types) in Rust:
+```rust, linenos
+#[repr(C)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn distance(a: Point, b: Point) -> f64 {
+    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+```
+Your crate also needs `crate-type = ["staticlib"]` under `[lib]`. Install the CLI with `cargo install --locked cheadergen_cli`, then generate the C header from your crate root:
+```sh
+cheadergen generate --output-dir include
+```
+cheadergen reads type information from `cargo doc --output-format=json`, which only exists on nightly. You don't have to make nightly your default toolchain, but a pinned nightly must be installed. If it's missing, cheadergen tells you which one to add[^12].
+
+The generated header (named after your crate) then contains:
+```c, linenos
+typedef struct {
+    double x;
+    double y;
+} Point;
+
+double distance(Point a, Point b);
+```
+
+{% note(clickable=true, hidden=true, header='Why not `cbindgen`') %}
+[cbindgen](https://github.com/mozilla/cbindgen) (created in 2017) is the long-established default, used by projects like Firefox. It parses Rust source directly with `syn`. cheadergen's authors argue that this approach can drift from rustc, require manual workarounds, and silently skip unsupported items. `cheadergen` relies on `rustdoc-json` instead, keeping type resolution aligned with the compiler and surfacing clearer diagnostics[^10]. It's also much younger (0.3.x), so weigh maturity against those benefits.
+{% end %}
+
+## Conclusion
+Every value that crosses between Rust and C rides on a contract the compiler can't check. Here's how you keep it honest:
+
+- **Give foreign symbols a signature:** `unsafe extern "C"` blocks describe C functions; `extern "C"` plus `#[unsafe(no_mangle)]` exposes yours.
+- **Use `core::ffi` aliases:** `c_int` and `c_char` follow the target; hard-coded `i32` and `u8` only follow your machine.
+- **Lock the layout:** `#[repr(C)]` for structs, enums, and unions, and `#[repr(transparent)]` for single-value wrappers.
+- **Validate what C sends:** take discriminants, tags, and pointer-length pairs as raw values and convert them in one place.
+- **Hide what doesn't fit:** pass an opaque pointer, and free it on the side that created it.
+- **Generate the boilerplate:** `bindgen` and `cheadergen` keep signatures in sync with the source of truth.
+
+Tools can generate the signatures, but not the contract. Who frees a pointer, how long a borrow lives, and which values C may send are still yours to get right.
+<!-- AUTHOR CHECK: if Part 3 is planned (strings, ownership, panics at the boundary), add one line pointing to it. -->
 
 ## Resources
 [^1]: [Foreign function interface](https://en.wikipedia.org/wiki/Foreign_function_interface)
@@ -449,3 +621,6 @@ Anything C hands you (enum discriminants, union tags, pointer-and-length pairs) 
 [^7]: [Type layout: Representations](https://doc.rust-lang.org/reference/type-layout.html#representations)
 [^8]: [Unions](https://doc.rust-lang.org/reference/items/unions.html)
 [^9]: [Function `std::slice::from_raw_parts`](https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html)
+[^10]: [Exposing Rust to C with cheadergen](https://progressive-web-apps-workshop.simplabs.com/c-to-rust-migration-book/course/02_basics/09_cheadergen)
+[^11]: [The bindgen User Guide](https://rust-lang.github.io/rust-bindgen/)
+[^12]: [cheadergen: Installation](https://cheadergen.com/getting-started/install.html)
